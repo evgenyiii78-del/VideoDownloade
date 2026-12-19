@@ -286,6 +286,24 @@ async def wait_for_disk(task, status, state, cancel, timeout=UPLOAD_TIMEOUT):
         raise
 
 
+YOUTUBE_SIGN_IN_MESSAGE = "❌ YouTube запросил подтверждение входа. Сейчас бот не может скачать этот ролик."
+
+
+def _youtube_sign_in_required(platform: str, error: BaseException) -> bool:
+    if platform != "YouTube":
+        return False
+
+    seen: set[int] = set()
+    exc: BaseException | None = error
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        message = " ".join(str(exc).casefold().replace("’", "'").split())
+        if "sign in to confirm you're not a bot" in message:
+            return True
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return False
+
+
 async def send_download(message, context, url: str, platform: str, mode: str) -> None:
     status = await message.reply_text("⏳ В очереди на скачивание…")
     task = None
@@ -440,15 +458,19 @@ async def send_download(message, context, url: str, platform: str, mode: str) ->
         await status.edit_text(f"☁️ {exc}")
     except NoMediaFileError as exc:
         await status.edit_text(f"❌ {exc}")
-    except DownloadError as exc:
-        logger.warning("Download failed for %s: %s", url, exc)
-        await status.edit_text(
-            "❌ Не удалось получить файл с сайта. Публикация может быть недоступна "
-            "или сайт ограничил загрузку. Подробная причина записана в логах бота."
-        )
-    except Exception:
-        logger.exception("Unexpected error while processing %s", url)
-        await status.edit_text("❌ Произошла внутренняя ошибка. Попробуйте другую ссылку.")
+    except Exception as exc:
+        if _youtube_sign_in_required(platform, exc):
+            logger.warning("YouTube requested sign-in confirmation (mode=%s)", mode)
+            await status.edit_text(YOUTUBE_SIGN_IN_MESSAGE)
+        elif isinstance(exc, DownloadError):
+            logger.warning("Download failed for %s: %s", url, exc)
+            await status.edit_text(
+                "❌ Не удалось получить файл с сайта. Публикация может быть недоступна "
+                "или сайт ограничил загрузку. Подробная причина записана в логах бота."
+            )
+        else:
+            logger.exception("Unexpected error while processing %s", url)
+            await status.edit_text("❌ Произошла внутренняя ошибка. Попробуйте другую ссылку.")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
