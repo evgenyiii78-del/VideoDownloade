@@ -32,7 +32,7 @@ def download_russian(url, platform, root, limit, cookies=None, ffmpeg=None, *, s
     try:
         if not subtitles:
             try:
-                return _download_with_ytdlp(url, platform, work, limit, None, ffmpeg,
+                return _download_with_ytdlp(url, platform, work, limit, cookies, ffmpeg,
                                            source_label='youtube-russian-audio', russian=True,
                                            telegram_limit_mb=telegram_limit_mb)
             except yt_dlp.utils.DownloadError as exc:
@@ -45,6 +45,8 @@ def download_russian(url, platform, root, limit, cookies=None, ffmpeg=None, *, s
             'socket_timeout': 30, 'retries': 2,
             'outtmpl': str(work / '%(id)s.%(ext)s'),
         }
+        if cookies is not None:
+            options['cookiefile'] = str(cookies)
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
         if not isinstance(info, dict):

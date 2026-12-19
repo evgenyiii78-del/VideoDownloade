@@ -273,6 +273,8 @@ def _download_with_ytdlp_once(
     }
 
     if platform == "YouTube":
+        # Keep yt-dlp's YouTube headers instead of forcing the iPhone user agent.
+        ydl_opts.pop("http_headers")
         # YouTube usually supplies separate audio/video streams.
         ydl_opts["format"] = "bv+ba/b"
         ydl_opts["format_sort"] = ["res", "fps", "vcodec:h264", "acodec:aac"]
@@ -580,9 +582,9 @@ def download_video(
                 platform=platform,
                 work_dir=work_dir,
                 max_upload_mb=max_upload_mb,
-                cookies_file=None,
+                cookies_file=cookies_file if platform == "YouTube" else None,
                 ffmpeg_location=ffmpeg_location,
-                source_label="yt-dlp-public",
+                source_label="youtube-session" if platform == "YouTube" and cookies_file else "yt-dlp-public",
             )
         except FileTooLargeError:
             raise
@@ -753,7 +755,8 @@ def download_audio(url: str, platform: str, download_root: Path,
     work_dir.mkdir(parents=True, exist_ok=False)
     try:
         return _download_with_ytdlp(url, platform, work_dir, max_upload_mb,
-                                   None, ffmpeg_location, audio=True)
+                                   cookies_file if platform == "YouTube" else None,
+                                   ffmpeg_location, audio=True)
     except Exception as exc:
         shutil.rmtree(work_dir, ignore_errors=True)
         if isinstance(exc, DownloadError):
@@ -1066,7 +1069,7 @@ def download_youtube_original(url, root, limit, cookies=None, ffmpeg=None, *, te
     work = root / uuid.uuid4().hex
     work.mkdir(parents=True)
     try:
-        return _download_with_ytdlp(url, 'YouTube', work, limit, None, ffmpeg,
+        return _download_with_ytdlp(url, 'YouTube', work, limit, cookies, ffmpeg,
                                    source_label='youtube-original', original=telegram_limit_mb is None,
                                    telegram_limit_mb=telegram_limit_mb)
     except Exception:

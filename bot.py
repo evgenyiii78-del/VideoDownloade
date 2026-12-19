@@ -12,6 +12,7 @@ from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from config import Settings
+from youtube_session import YouTubeSession
 from yandex_disk import DiskError, upload_file, UPLOAD_TIMEOUT
 from russian import download_russian
 from downloader import (
@@ -36,6 +37,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("video_downloader_bot")
 
 SETTINGS = Settings.from_env()
+YOUTUBE_SESSION = YouTubeSession.from_env(SETTINGS.admin_id)
 USERS_DB = SETTINGS.download_dir / "users.sqlite3"
 init_users_db(USERS_DB)
 DOWNLOAD_SEMAPHORE = asyncio.Semaphore(SETTINGS.max_concurrent_downloads)
@@ -202,51 +204,64 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     ACTIVE_USERS.add(user_id)
     try:
         await query.answer()
-        await send_download(query.message, context, url, platform, mode)
+        await send_download(query.message, context, url, platform, mode, user_id=user_id)
     finally:
         ACTIVE_USERS.discard(user_id)
 
 
-async def _download(url: str, platform: str, mode: str):
+async def _download(url: str, platform: str, mode: str, *, user_id=None, chat_id=None):
     async with DOWNLOAD_SEMAPHORE:
-        if platform == "YouTube" and (mode == "original" or (mode == "video" and SETTINGS.yandex_disk_token)):
-            return await asyncio.to_thread(
-                download_youtube_original, url, SETTINGS.download_dir, SETTINGS.download_limit_mb,
-                SETTINGS.cookies_file, SETTINGS.ffmpeg_location,
-                telegram_limit_mb=SETTINGS.max_upload_mb if mode == "video" else None,
-            )
-        if mode in {"ruvideo", "rusubs"}:
-            return await asyncio.to_thread(
-                download_russian, url, platform, SETTINGS.download_dir, SETTINGS.download_limit_mb,
-                SETTINGS.cookies_file, SETTINGS.ffmpeg_location, subtitles=mode == "rusubs",
-                telegram_limit_mb=SETTINGS.max_upload_mb if SETTINGS.yandex_disk_token else None,
-            )
-
-        if platform == "Instagram" and mode in {"video", "original"}:
-            try:
-                return await asyncio.to_thread(
-                    download_instagram_original,
-                    url,
-                    SETTINGS.download_dir,
-                    SETTINGS.download_limit_mb,
-                    SETTINGS.cookies_file,
-                    SETTINGS.ffmpeg_location,
-                )
-            except FileTooLargeError:
+        cookies = None if platform == "YouTube" else SETTINGS.cookies_file
+        try:
+            return await _download_once(url, platform, mode, cookies)
+        except Exception as exc:
+            if not _youtube_sign_in_required(platform, exc) or not YOUTUBE_SESSION.permits(user_id, chat_id):
                 raise
-            except Exception as exc:
-                if mode == "original":
-                    raise
-                logger.warning(
-                    "Instagram native stream failed; falling back to regular downloader: %s",
-                    exc,
-                )
 
+        logger.info("YouTube sign-in required, retrying with session (mode=%s)", mode)
+        with YOUTUBE_SESSION.private_copy() as session_file:
+            return await _download_once(url, platform, mode, session_file)
+
+
+async def _download_once(url: str, platform: str, mode: str, cookies_file: Path | None):
+    if platform == "YouTube" and (mode == "original" or (mode == "video" and SETTINGS.yandex_disk_token)):
         return await asyncio.to_thread(
-            download_audio if mode == "audio" else download_video,
-            url, platform, SETTINGS.download_dir, SETTINGS.download_limit_mb,
-            SETTINGS.cookies_file, SETTINGS.ffmpeg_location,
+            download_youtube_original, url, SETTINGS.download_dir, SETTINGS.download_limit_mb,
+            cookies_file, SETTINGS.ffmpeg_location,
+            telegram_limit_mb=SETTINGS.max_upload_mb if mode == "video" else None,
         )
+    if mode in {"ruvideo", "rusubs"}:
+        return await asyncio.to_thread(
+            download_russian, url, platform, SETTINGS.download_dir, SETTINGS.download_limit_mb,
+            cookies_file, SETTINGS.ffmpeg_location, subtitles=mode == "rusubs",
+            telegram_limit_mb=SETTINGS.max_upload_mb if SETTINGS.yandex_disk_token else None,
+        )
+
+    if platform == "Instagram" and mode in {"video", "original"}:
+        try:
+            return await asyncio.to_thread(
+                download_instagram_original,
+                url,
+                SETTINGS.download_dir,
+                SETTINGS.download_limit_mb,
+                cookies_file,
+                SETTINGS.ffmpeg_location,
+            )
+        except FileTooLargeError:
+            raise
+        except Exception as exc:
+            if mode == "original":
+                raise
+            logger.warning(
+                "Instagram native stream failed; falling back to regular downloader: %s",
+                exc,
+            )
+
+    return await asyncio.to_thread(
+        download_audio if mode == "audio" else download_video,
+        url, platform, SETTINGS.download_dir, SETTINGS.download_limit_mb,
+        cookies_file, SETTINGS.ffmpeg_location,
+    )
 
 
 def _cleanup_late_download(task):
@@ -304,7 +319,7 @@ def _youtube_sign_in_required(platform: str, error: BaseException) -> bool:
     return False
 
 
-async def send_download(message, context, url: str, platform: str, mode: str) -> None:
+async def send_download(message, context, url: str, platform: str, mode: str, *, user_id=None) -> None:
     status = await message.reply_text("⏳ В очереди на скачивание…")
     task = None
     upload_task = None
@@ -317,7 +332,9 @@ async def send_download(message, context, url: str, platform: str, mode: str) ->
             "rusubs": "русские субтитры",
         }.get(mode, "видео")
         await status.edit_text(f"⏳ Готовлю {label} из {platform}…")
-        task = asyncio.create_task(_download(url, platform, mode))
+        task = asyncio.create_task(_download(
+            url, platform, mode, user_id=user_id, chat_id=message.chat_id,
+        ))
         result = await asyncio.wait_for(asyncio.shield(task), timeout=900 if SETTINGS.yandex_disk_token else 300)
 
         try:
@@ -461,7 +478,11 @@ async def send_download(message, context, url: str, platform: str, mode: str) ->
     except Exception as exc:
         if _youtube_sign_in_required(platform, exc):
             logger.warning("YouTube requested sign-in confirmation (mode=%s)", mode)
-            await status.edit_text(YOUTUBE_SIGN_IN_MESSAGE)
+            if YOUTUBE_SESSION.permits(user_id, message.chat_id):
+                await status.edit_text("❌ YouTube снова запросил вход после повтора с сохранённой сессией. "
+                                       "Администратору стоит проверить cookies и доступ с сервера.")
+            else:
+                await status.edit_text(YOUTUBE_SIGN_IN_MESSAGE)
         elif isinstance(exc, DownloadError):
             logger.warning("Download failed for %s: %s", url, exc)
             await status.edit_text(
@@ -493,6 +514,7 @@ def main() -> None:
 
     version = Path(__file__).with_name("VERSION").read_text().strip()
     logger.info("VideoDownloaderBot v%s started; Yandex Disk configured=%s", version, bool(SETTINGS.yandex_disk_token))
+    logger.info("YouTube session configured=%s", bool(YOUTUBE_SESSION.cookies))
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
